@@ -11,8 +11,11 @@ find_package(Boost 1.74 REQUIRED)
 find_package(OpenSSL 3.0 REQUIRED)
 
 add_library(minivpn_core STATIC
+    src/cipher.cpp
     src/config.cpp
     src/logger.cpp
+    src/tun_device.cpp
+    src/tunnel.cpp
 )
 
 target_include_directories(minivpn_core
