@@ -1,14 +1,21 @@
+#include "minivpn/cipher.hpp"
 #include "minivpn/config.hpp"
 #include "minivpn/logger.hpp"
+#include "minivpn/tunnel.hpp"
 
-#include <boost/asio/executor_work_guard.hpp>
-#include <boost/asio/io_context.hpp>
-#include <boost/asio/signal_set.hpp>
-
+#include <atomic>
 #include <csignal>
 #include <exception>
 #include <iostream>
 #include <sstream>
+
+namespace {
+std::atomic<bool> g_stop_requested{false};
+
+void signal_handler(int /*signum*/) noexcept {
+    g_stop_requested.store(true, std::memory_order_release);
+}
+}  // namespace
 
 int main(int argc, char* argv[]) {
     try {
@@ -22,8 +29,11 @@ int main(int argc, char* argv[]) {
             minivpn::Logger::instance().set_level(minivpn::LogLevel::Debug);
         }
 
+        std::signal(SIGINT, signal_handler);
+        std::signal(SIGTERM, signal_handler);
+
         std::ostringstream banner;
-        banner << "Starting MiniVPN daemon | mode=" << minivpn::to_string(cfg.mode)
+        banner << "Starting MiniVPN | mode=" << minivpn::to_string(cfg.mode)
                << " tun=" << cfg.tun_name << " (" << cfg.tun_cidr << ")"
                << " local=" << cfg.local_ip << ':' << cfg.local_port;
         if (!cfg.remote_ip.empty()) {
@@ -32,22 +42,9 @@ int main(int argc, char* argv[]) {
         banner << " cipher=" << minivpn::to_string(cfg.cipher);
         minivpn::log_info(banner.str());
 
-        boost::asio::io_context io_ctx;
-        auto work_guard = boost::asio::make_work_guard(io_ctx);
-
-        boost::asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
-        signals.async_wait([&](const boost::system::error_code& ec, int sig_num) {
-            if (!ec) {
-                minivpn::log_info("Received termination signal (" +
-                                  std::to_string(sig_num) +
-                                  "), shutting down gracefully...");
-                work_guard.reset();
-                io_ctx.stop();
-            }
-        });
-
-        minivpn::log_debug("Event loop initialized");
-        io_ctx.run();
+        auto cipher = minivpn::create_cipher(cfg.cipher);
+        minivpn::Tunnel tunnel(cfg, std::move(cipher));
+        tunnel.run(g_stop_requested);
 
         minivpn::log_info("MiniVPN stopped cleanly.");
         return 0;
