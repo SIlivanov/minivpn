@@ -14,6 +14,7 @@ add_library(minivpn_core STATIC
     src/cipher.cpp
     src/config.cpp
     src/logger.cpp
+    src/packet_codec.cpp
     src/tun_device.cpp
     src/tunnel.cpp
 )
