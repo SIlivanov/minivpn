@@ -3,19 +3,13 @@
 #include "minivpn/logger.hpp"
 #include "minivpn/tunnel.hpp"
 
-#include <atomic>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/signal_set.hpp>
+
 #include <csignal>
 #include <exception>
 #include <iostream>
 #include <sstream>
-
-namespace {
-std::atomic<bool> g_stop_requested{false};
-
-void signal_handler(int /*signum*/) noexcept {
-    g_stop_requested.store(true, std::memory_order_release);
-}
-}  // namespace
 
 int main(int argc, char* argv[]) {
     try {
@@ -29,9 +23,6 @@ int main(int argc, char* argv[]) {
             minivpn::Logger::instance().set_level(minivpn::LogLevel::Debug);
         }
 
-        std::signal(SIGINT, signal_handler);
-        std::signal(SIGTERM, signal_handler);
-
         std::ostringstream banner;
         banner << "Starting MiniVPN | mode=" << minivpn::to_string(cfg.mode)
                << " tun=" << cfg.tun_name << " (" << cfg.tun_cidr << ")"
@@ -42,9 +33,21 @@ int main(int argc, char* argv[]) {
         banner << " cipher=" << minivpn::to_string(cfg.cipher);
         minivpn::log_info(banner.str());
 
+        boost::asio::io_context io_ctx;
         auto cipher = minivpn::create_cipher(cfg.cipher);
-        minivpn::Tunnel tunnel(cfg, std::move(cipher));
-        tunnel.run(g_stop_requested);
+        minivpn::Tunnel tunnel(io_ctx, cfg, std::move(cipher));
+
+        boost::asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
+        signals.async_wait([&](const boost::system::error_code& ec, int sig_num) {
+            if (!ec) {
+                minivpn::log_info("Received signal (" + std::to_string(sig_num) +
+                                  "), stopping async tunnel...");
+                tunnel.stop();
+            }
+        });
+
+        tunnel.start();
+        io_ctx.run();
 
         minivpn::log_info("MiniVPN stopped cleanly.");
         return 0;

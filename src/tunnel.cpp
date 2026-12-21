@@ -1,108 +1,181 @@
 #include "minivpn/tunnel.hpp"
 #include "minivpn/logger.hpp"
 
-#include <array>
-#include <cerrno>
-#include <poll.h>
-#include <system_error>
-#include <vector>
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/system/error_code.hpp>
+#include <boost/system/system_error.hpp>
+
+#include <unistd.h>
+#include <utility>
 
 namespace minivpn {
 
-namespace {
-constexpr size_t kMaxPacketBuffer = 2048;
-}  // namespace
-
-Tunnel::Tunnel(const Config& cfg, std::unique_ptr<ICipher> cipher)
+Tunnel::Tunnel(boost::asio::io_context& io_ctx,
+               const Config& cfg,
+               std::unique_ptr<ICipher> cipher)
     : cfg_(cfg),
       cipher_(std::move(cipher)),
       tun_(cfg_.tun_name, cfg_.tun_cidr, TunDevice::kDefaultMtu),
+      io_ctx_(io_ctx),
+      tun_stream_(io_ctx_),
       udp_socket_(io_ctx_) {
+    const int tun_fd = tun_.release_fd();
+    boost::system::error_code assign_ec;
+    tun_stream_.assign(tun_fd, assign_ec);
+    if (assign_ec) {
+        ::close(tun_fd);
+        throw boost::system::system_error(
+            assign_ec, "Failed to assign TUN fd to Boost.Asio");
+    }
+    tun_stream_.non_blocking(true);
+
     const auto local_addr = boost::asio::ip::make_address(cfg_.local_ip);
     const boost::asio::ip::udp::endpoint local_ep(local_addr, cfg_.local_port);
 
     udp_socket_.open(local_ep.protocol());
     udp_socket_.set_option(boost::asio::ip::udp::socket::reuse_address(true));
     udp_socket_.bind(local_ep);
+    udp_socket_.non_blocking(true);
 
     if (!cfg_.remote_ip.empty()) {
         const auto remote_addr = boost::asio::ip::make_address(cfg_.remote_ip);
         peer_endpoint_.emplace(remote_addr, cfg_.remote_port);
     }
 
-    log_info("UDP transport bound to " + cfg_.local_ip + ":" +
-             std::to_string(cfg_.local_port) +
+    log_info("Async tunnel ready on '" + tun_.name() + "', UDP " +
+             cfg_.local_ip + ":" + std::to_string(cfg_.local_port) +
              " (cipher=" + std::string(cipher_->name()) + ")");
 }
 
-void Tunnel::run(const std::atomic<bool>& stop_flag) {
-    std::array<struct pollfd, 2> fds{};
-    fds[0].fd = tun_.fd();
-    fds[0].events = POLLIN;
-    fds[1].fd = udp_socket_.native_handle();
-    fds[1].events = POLLIN;
-
-    while (!stop_flag.load(std::memory_order_acquire)) {
-        const int ready = ::poll(fds.data(), fds.size(), 200);
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            throw std::system_error(errno, std::generic_category(), "poll() failed");
-        }
-        if (ready == 0) {
-            continue;
-        }
-
-        if ((fds[0].revents & POLLIN) != 0) {
-            handle_tun_readable();
-        }
-        if ((fds[1].revents & POLLIN) != 0) {
-            handle_udp_readable();
-        }
-    }
+void Tunnel::start() {
+    stopped_ = false;
+    do_tun_read();
+    do_udp_read();
 }
 
-void Tunnel::handle_tun_readable() {
-    std::array<uint8_t, kMaxPacketBuffer> raw_buf{};
-    const ssize_t n = tun_.read_packet(raw_buf);
-    if (n <= 0) {
+void Tunnel::stop() {
+    if (stopped_) {
+        return;
+    }
+    stopped_ = true;
+
+    boost::system::error_code ec;
+    tun_stream_.cancel(ec);
+    tun_stream_.close(ec);
+    udp_socket_.cancel(ec);
+    udp_socket_.close(ec);
+
+    udp_send_queue_.clear();
+    tun_write_queue_.clear();
+}
+
+void Tunnel::do_tun_read() {
+    if (stopped_) {
         return;
     }
 
+    tun_stream_.async_read_some(
+        boost::asio::buffer(tun_read_buf_),
+        [this](const boost::system::error_code& ec, std::size_t bytes_read) {
+            if (ec == boost::asio::error::operation_aborted || stopped_) {
+                return;
+            }
+            if (ec) {
+                log_warn("TUN async_read_some error: " + ec.message());
+                if (ec == boost::asio::error::bad_descriptor ||
+                    ec == boost::asio::error::eof) {
+                    return;
+                }
+            } else if (bytes_read > 0) {
+                on_tun_packet(
+                    std::span<const uint8_t>(tun_read_buf_.data(), bytes_read));
+            }
+            do_tun_read();
+        });
+}
+
+void Tunnel::do_udp_read() {
+    if (stopped_) {
+        return;
+    }
+
+    udp_socket_.async_receive_from(
+        boost::asio::buffer(udp_read_buf_),
+        udp_sender_ep_,
+        [this](const boost::system::error_code& ec, std::size_t bytes_recvd) {
+            if (ec == boost::asio::error::operation_aborted || stopped_) {
+                return;
+            }
+            if (ec) {
+                log_warn("UDP async_receive_from error: " + ec.message());
+                if (ec == boost::asio::error::bad_descriptor) {
+                    return;
+                }
+            } else if (bytes_recvd > 0) {
+                on_udp_datagram(
+                    std::span<const uint8_t>(udp_read_buf_.data(), bytes_recvd),
+                    udp_sender_ep_);
+            }
+            do_udp_read();
+        });
+}
+
+void Tunnel::on_tun_packet(std::span<const uint8_t> plaintext) {
     if (!peer_endpoint_.has_value()) {
         log_debug("Dropping outbound packet: peer endpoint is not established yet");
         return;
     }
 
-    std::vector<uint8_t> wire_payload;
-    cipher_->encrypt(std::span<const uint8_t>(raw_buf.data(), static_cast<size_t>(n)),
-                     {}, 0, wire_payload);
+    PacketHeader header{};
+    header.magic = kProtocolMagic;
+    header.version = kProtocolVersion;
+    header.msg_type = MsgType::Data;
+    header.key_id = 0;  // слот активного ключа передачи
+    header.seq_num = tx_seq_num_++;
 
-    boost::system::error_code ec;
-    udp_socket_.send_to(boost::asio::buffer(wire_payload), *peer_endpoint_, 0, ec);
-    if (ec) {
-        log_warn("UDP send_to error: " + ec.message());
-    } else {
-        log_debug("TUN -> UDP: " + std::to_string(n) + " bytes");
-    }
+    std::array<uint8_t, kHeaderSize> encoded_header{};
+    PacketCodec::encode_header(header, encoded_header);
+
+    std::vector<uint8_t> ciphertext;
+    cipher_->encrypt(plaintext, encoded_header, header.seq_num, ciphertext);
+
+    std::vector<uint8_t> frame =
+        PacketCodec::encode_frame(encoded_header, ciphertext);
+
+    log_debug("TUN -> UDP: seq=" + std::to_string(header.seq_num) +
+              " payload=" + std::to_string(plaintext.size()) +
+              "B wire=" + std::to_string(frame.size()) + "B");
+    enqueue_udp_send(*peer_endpoint_, std::move(frame));
 }
 
-void Tunnel::handle_udp_readable() {
-    std::array<uint8_t, kMaxPacketBuffer> udp_buf{};
-    boost::asio::ip::udp::endpoint sender;
-    boost::system::error_code ec;
-
-    const size_t n = udp_socket_.receive_from(
-        boost::asio::buffer(udp_buf), sender, 0, ec);
-    if (ec || n == 0) {
-        if (ec && ec != boost::asio::error::interrupted) {
-            log_warn("UDP receive_from error: " + ec.message());
-        }
+void Tunnel::on_udp_datagram(std::span<const uint8_t> datagram,
+                             const boost::asio::ip::udp::endpoint& sender) {
+    const auto frame_opt = PacketCodec::decode_frame(datagram);
+    if (!frame_opt.has_value()) {
+        log_debug("Dropping malformed UDP frame from " +
+                  sender.address().to_string());
         return;
     }
 
-    // В режиме сервера запоминаем адрес клиента по первому пришедшему пакету
+    const auto& frame = *frame_opt;
+    if (frame.header.msg_type != MsgType::Data) {
+        log_debug("Ignoring non-data frame (type=" +
+                  std::to_string(static_cast<int>(frame.header.msg_type)) + ")");
+        return;
+    }
+    if (frame.payload.empty()) {
+        log_debug("Dropping empty Data frame");
+        return;
+    }
+
+    std::vector<uint8_t> ip_packet;
+    if (!cipher_->decrypt(frame.payload, frame.aad, frame.header.seq_num, ip_packet)) {
+        log_warn("Packet decryption/authentication failed, dropping");
+        return;
+    }
+
+    // Обновляем endpoint клиента только после успешного разбора и проверки пакета
     if (cfg_.mode == Mode::Server) {
         if (!peer_endpoint_.has_value() || *peer_endpoint_ != sender) {
             peer_endpoint_ = sender;
@@ -111,17 +184,87 @@ void Tunnel::handle_udp_readable() {
         }
     }
 
-    std::vector<uint8_t> ip_packet;
-    if (!cipher_->decrypt(std::span<const uint8_t>(udp_buf.data(), n),
-                          {}, 0, ip_packet)) {
-        log_warn("Packet decryption/authentication failed, dropping");
+    log_debug("UDP -> TUN: seq=" + std::to_string(frame.header.seq_num) +
+              " ip=" + std::to_string(ip_packet.size()) + "B");
+    enqueue_tun_write(std::move(ip_packet));
+}
+
+void Tunnel::enqueue_udp_send(const boost::asio::ip::udp::endpoint& endpoint,
+                              std::vector<uint8_t> frame) {
+    if (stopped_ || frame.empty()) {
+        return;
+    }
+    if (udp_send_queue_.size() >= kMaxQueueDepth) {
+        log_warn("UDP send queue full, dropping outbound frame");
         return;
     }
 
-    if (!ip_packet.empty()) {
-        (void)tun_.write_packet(ip_packet);
-        log_debug("UDP -> TUN: " + std::to_string(ip_packet.size()) + " bytes");
+    const bool send_in_progress = !udp_send_queue_.empty();
+    udp_send_queue_.push_back(UdpOutgoing{endpoint, std::move(frame)});
+    if (!send_in_progress) {
+        do_udp_send();
     }
+}
+
+void Tunnel::do_udp_send() {
+    if (udp_send_queue_.empty() || stopped_) {
+        return;
+    }
+
+    const auto& front = udp_send_queue_.front();
+    udp_socket_.async_send_to(
+        boost::asio::buffer(front.data),
+        front.endpoint,
+        [this](const boost::system::error_code& ec, std::size_t /*bytes_sent*/) {
+            if (ec == boost::asio::error::operation_aborted || stopped_) {
+                return;
+            }
+            if (ec) {
+                log_warn("UDP async_send_to error: " + ec.message());
+            }
+            if (!udp_send_queue_.empty()) {
+                udp_send_queue_.pop_front();
+            }
+            do_udp_send();
+        });
+}
+
+void Tunnel::enqueue_tun_write(std::vector<uint8_t> packet) {
+    if (stopped_ || packet.empty()) {
+        return;
+    }
+    if (tun_write_queue_.size() >= kMaxQueueDepth) {
+        log_warn("TUN write queue full, dropping inbound packet");
+        return;
+    }
+
+    const bool write_in_progress = !tun_write_queue_.empty();
+    tun_write_queue_.push_back(std::move(packet));
+    if (!write_in_progress) {
+        do_tun_write();
+    }
+}
+
+void Tunnel::do_tun_write() {
+    if (tun_write_queue_.empty() || stopped_) {
+        return;
+    }
+
+    boost::asio::async_write(
+        tun_stream_,
+        boost::asio::buffer(tun_write_queue_.front()),
+        [this](const boost::system::error_code& ec, std::size_t /*bytes_written*/) {
+            if (ec == boost::asio::error::operation_aborted || stopped_) {
+                return;
+            }
+            if (ec) {
+                log_warn("TUN async_write error: " + ec.message());
+            }
+            if (!tun_write_queue_.empty()) {
+                tun_write_queue_.pop_front();
+            }
+            do_tun_write();
+        });
 }
 
 }  // namespace minivpn
