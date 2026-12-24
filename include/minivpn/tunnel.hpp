@@ -24,7 +24,8 @@ class Tunnel {
 public:
     Tunnel(boost::asio::io_context& io_ctx,
            const Config& cfg,
-           std::unique_ptr<ICipher> cipher);
+           std::unique_ptr<ICipher> tx_cipher,
+           std::unique_ptr<ICipher> rx_cipher);
 
     Tunnel(const Tunnel&) = delete;
     Tunnel& operator=(const Tunnel&) = delete;
@@ -56,7 +57,8 @@ private:
     void enqueue_tun_write(std::vector<uint8_t> packet);
 
     Config cfg_;
-    std::unique_ptr<ICipher> cipher_;
+    std::unique_ptr<ICipher> tx_cipher_;
+    std::unique_ptr<ICipher> rx_cipher_;
     TunDevice tun_;
     boost::asio::io_context& io_ctx_;
     boost::asio::posix::stream_descriptor tun_stream_;

@@ -13,13 +13,18 @@ namespace minivpn {
 
 Tunnel::Tunnel(boost::asio::io_context& io_ctx,
                const Config& cfg,
-               std::unique_ptr<ICipher> cipher)
+               std::unique_ptr<ICipher> tx_cipher,
+               std::unique_ptr<ICipher> rx_cipher)
     : cfg_(cfg),
-      cipher_(std::move(cipher)),
+      tx_cipher_(std::move(tx_cipher)),
+      rx_cipher_(std::move(rx_cipher)),
       tun_(cfg_.tun_name, cfg_.tun_cidr, TunDevice::kDefaultMtu),
       io_ctx_(io_ctx),
       tun_stream_(io_ctx_),
       udp_socket_(io_ctx_) {
+    if (!tx_cipher_ || !rx_cipher_) {
+        throw std::invalid_argument("Tunnel requires valid tx and rx ciphers");
+    }
     const int tun_fd = tun_.release_fd();
     boost::system::error_code assign_ec;
     tun_stream_.assign(tun_fd, assign_ec);
@@ -45,7 +50,7 @@ Tunnel::Tunnel(boost::asio::io_context& io_ctx,
 
     log_info("Async tunnel ready on '" + tun_.name() + "', UDP " +
              cfg_.local_ip + ":" + std::to_string(cfg_.local_port) +
-             " (cipher=" + std::string(cipher_->name()) + ")");
+             " (cipher=" + std::string(tx_cipher_->name()) + ")");
 }
 
 void Tunnel::start() {
@@ -138,7 +143,7 @@ void Tunnel::on_tun_packet(std::span<const uint8_t> plaintext) {
     PacketCodec::encode_header(header, encoded_header);
 
     std::vector<uint8_t> ciphertext;
-    cipher_->encrypt(plaintext, encoded_header, header.seq_num, ciphertext);
+    tx_cipher_->encrypt(plaintext, encoded_header, header.seq_num, ciphertext);
 
     std::vector<uint8_t> frame =
         PacketCodec::encode_frame(encoded_header, ciphertext);
@@ -170,7 +175,7 @@ void Tunnel::on_udp_datagram(std::span<const uint8_t> datagram,
     }
 
     std::vector<uint8_t> ip_packet;
-    if (!cipher_->decrypt(frame.payload, frame.aad, frame.header.seq_num, ip_packet)) {
+    if (!rx_cipher_->decrypt(frame.payload, frame.aad, frame.header.seq_num, ip_packet)) {
         log_warn("Packet decryption/authentication failed, dropping");
         return;
     }

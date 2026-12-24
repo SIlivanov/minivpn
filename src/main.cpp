@@ -34,8 +34,8 @@ int main(int argc, char* argv[]) {
         minivpn::log_info(banner.str());
 
         boost::asio::io_context io_ctx;
-        auto cipher = minivpn::create_cipher(cfg.cipher);
-        minivpn::Tunnel tunnel(io_ctx, cfg, std::move(cipher));
+        auto [tx_cipher, rx_cipher] = minivpn::create_psk_cipher_pair(cfg.cipher, cfg.mode);
+        minivpn::Tunnel tunnel(io_ctx, cfg, std::move(tx_cipher), std::move(rx_cipher));
 
         boost::asio::signal_set signals(io_ctx, SIGINT, SIGTERM);
         signals.async_wait([&](const boost::system::error_code& ec, int sig_num) {
